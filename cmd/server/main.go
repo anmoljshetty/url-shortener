@@ -18,9 +18,10 @@ func main() {
 	// NewServeMux creates an isolated router instead of relying on the global
 	// http.DefaultServeMux (which third-party imports could accidentally register on).
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", healthHandler)
-	mux.HandleFunc("POST /shorten", urlHandler.Shorten)
-	mux.HandleFunc("GET /{code}", urlHandler.Redirect)
+	mux.HandleFunc("/health", handler.RequireMethod(http.MethodGet, healthHandler))
+	mux.HandleFunc("/shorten", handler.RequireMethod(http.MethodPost, urlHandler.Shorten))
+	mux.HandleFunc("/{code}", handler.RequireMethod(http.MethodGet, urlHandler.Redirect))
+	mux.HandleFunc("/", handler.NotFound)
 
 	srv := &http.Server{
 		Addr:    ":8080",
