@@ -8,13 +8,19 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"url-shortener/internal/handler"
 )
 
 func main() {
+	urlHandler := handler.NewURLHandler()
+
 	// NewServeMux creates an isolated router instead of relying on the global
 	// http.DefaultServeMux (which third-party imports could accidentally register on).
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler)
+	mux.HandleFunc("POST /shorten", urlHandler.Shorten)
+	mux.HandleFunc("GET /{code}", urlHandler.Redirect)
 
 	srv := &http.Server{
 		Addr:    ":8080",
