@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,20 +9,27 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
+	"url-shortener/internal/cache"
 	"url-shortener/internal/store"
 )
 
-const maxURLLength = 2048
+const (
+	maxURLLength = 2048
+	cacheTimeout = 1 * time.Second
+	dbTimeout    = 3 * time.Second
+)
 
-// URLHandler depends on the store.URLStore interface rather than a concrete DB
-// so storage can be backed by Postgres, Redis+Postgres, or a mock in tests.
+// URLHandler depends on store.URLStore and cache.URLCache interfaces rather than
+// concrete implementations so Postgres, Redis, or mocks can be swapped easily.
 type URLHandler struct {
 	store store.URLStore
+	cache cache.URLCache
 }
 
-func NewURLHandler(s store.URLStore) *URLHandler {
-	return &URLHandler{store: s}
+func NewURLHandler(s store.URLStore, c cache.URLCache) *URLHandler {
+	return &URLHandler{store: s, cache: c}
 }
 
 // for decoding incoming JSON into a Go struct
@@ -47,7 +55,10 @@ func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code, err := h.store.Save(r.Context(), validURL)
+	dbCtx, cancelDB := context.WithTimeout(r.Context(), dbTimeout)
+	defer cancelDB()
+
+	code, err := h.store.Save(dbCtx, validURL)
 	if err != nil {
 		// Log the internal DB error server-side, but return a generic 500 to clients.
 		log.Printf("failed to save URL: %v", err)
@@ -61,7 +72,29 @@ func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
 func (h *URLHandler) Redirect(w http.ResponseWriter, r *http.Request) {
 	code := r.PathValue("code")
 
-	originalURL, err := h.store.FindByCode(r.Context(), code)
+	// 1. Try the cache first (cache-aside). A short timeout ensures a slow or
+	// unreachable Redis does not stall the redirect.
+	cacheCtx, cancelCache := context.WithTimeout(r.Context(), cacheTimeout)
+	defer cancelCache()
+
+	cachedURL, err := h.cache.Get(cacheCtx, code)
+	if err == nil {
+		log.Printf("cache hit for code %q", code)
+		http.Redirect(w, r, cachedURL, http.StatusFound)
+		return
+	}
+	if errors.Is(err, cache.ErrCacheMiss) {
+		log.Printf("cache miss for code %q", code)
+	} else {
+		// Never fail a redirect because of Redis; log and fall back to Postgres.
+		log.Printf("cache get failed for code %q (falling back to db): %v", code, err)
+	}
+
+	// 2. On cache miss or cache error, look up the original URL in Postgres.
+	dbCtx, cancelDB := context.WithTimeout(r.Context(), dbTimeout)
+	defer cancelDB()
+
+	originalURL, err := h.store.FindByCode(dbCtx, code)
 	if errors.Is(err, store.ErrNotFound) {
 		WriteError(w, http.StatusNotFound, "short URL not found")
 		return
@@ -70,6 +103,14 @@ func (h *URLHandler) Redirect(w http.ResponseWriter, r *http.Request) {
 		log.Printf("failed to look up code %q: %v", code, err)
 		WriteError(w, http.StatusInternalServerError, "failed to look up short URL")
 		return
+	}
+
+	// 3. Populate the cache for future reads. A failure here is logged, not fatal.
+	setCtx, cancelSet := context.WithTimeout(r.Context(), cacheTimeout)
+	defer cancelSet()
+
+	if err := h.cache.Set(setCtx, code, originalURL); err != nil {
+		log.Printf("cache set failed for code %q: %v", code, err)
 	}
 
 	// 302 (Found) prevents browsers from permanently caching the redirect,

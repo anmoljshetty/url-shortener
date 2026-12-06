@@ -14,6 +14,7 @@ import (
 	// Blank import registers the pgx driver with Go's standard database/sql package.
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"url-shortener/internal/cache"
 	"url-shortener/internal/handler"
 	"url-shortener/internal/store"
 	"url-shortener/migrations"
@@ -50,8 +51,33 @@ func main() {
 		log.Fatalf("failed to run migrations: %v", err)
 	}
 
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
+	cacheTTL := 1 * time.Hour
+	if ttlEnv := os.Getenv("CACHE_TTL"); ttlEnv != "" {
+		parsedTTL, err := time.ParseDuration(ttlEnv)
+		if err != nil || parsedTTL <= 0 {
+			log.Fatalf("invalid CACHE_TTL %q (expected positive duration like 1h or 30m): %v", ttlEnv, err)
+		}
+		cacheTTL = parsedTTL
+	}
+
+	urlCache := cache.NewRedisCache(redisAddr, cacheTTL)
+	defer urlCache.Close()
+
+	// Redis is a cache, not the source of truth: warn if unreachable at startup
+	// instead of crashing, so redirects can still fall back to Postgres.
+	if err := urlCache.Ping(startupCtx); err != nil {
+		log.Printf("warning: redis unavailable at %s (%v); redirects will fall back to postgres", redisAddr, err)
+	} else {
+		log.Printf("connected to redis at %s (ttl=%s)", redisAddr, cacheTTL)
+	}
+
 	urlStore := store.NewPostgresStore(db)
-	urlHandler := handler.NewURLHandler(urlStore)
+	urlHandler := handler.NewURLHandler(urlStore, urlCache)
 
 	// NewServeMux creates an isolated router instead of relying on the global
 	// http.DefaultServeMux (which third-party imports could accidentally register on).
