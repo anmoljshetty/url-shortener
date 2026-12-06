@@ -2,18 +2,56 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	// Blank import registers the pgx driver with Go's standard database/sql package.
+	_ "github.com/jackc/pgx/v5/stdlib"
+
 	"url-shortener/internal/handler"
+	"url-shortener/internal/store"
+	"url-shortener/migrations"
 )
 
 func main() {
-	urlHandler := handler.NewURLHandler()
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://postgres:postgres@localhost:5432/url_shortener?sslmode=disable"
+	}
+
+	// sql.Open creates a connection pool handle (*sql.DB), not a single connection.
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		log.Fatalf("failed to open database: %v", err)
+	}
+	defer db.Close()
+
+	// Tune the built-in pool so we reuse connections instead of opening a new TCP/TLS
+	// connection to PostgreSQL on every request.
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
+
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelStartup()
+
+	// sql.Open is lazy; PingContext verifies Postgres is actually reachable right now.
+	if err := db.PingContext(startupCtx); err != nil {
+		log.Fatalf("failed to connect to database: %v", err)
+	}
+
+	if err := migrations.Run(startupCtx, db); err != nil {
+		log.Fatalf("failed to run migrations: %v", err)
+	}
+
+	urlStore := store.NewPostgresStore(db)
+	urlHandler := handler.NewURLHandler(urlStore)
 
 	// NewServeMux creates an isolated router instead of relying on the global
 	// http.DefaultServeMux (which third-party imports could accidentally register on).

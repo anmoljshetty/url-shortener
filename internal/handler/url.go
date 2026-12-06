@@ -4,36 +4,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"sync"
+
+	"url-shortener/internal/store"
 )
 
 const maxURLLength = 2048
 
-// We use an RWMutex because Go maps are not safe for concurrent access,
-// and reads (redirects) happen much more often than writes (shortens).
+// URLHandler depends on the store.URLStore interface rather than a concrete DB
+// so storage can be backed by Postgres, Redis+Postgres, or a mock in tests.
 type URLHandler struct {
-	mu      sync.RWMutex
-	urls    map[string]string
-	counter uint64
+	store store.URLStore
 }
 
-func NewURLHandler() *URLHandler {
-	return &URLHandler{
-		//mu is unlocked and counter is intialized to 0 here
-		urls: make(map[string]string),
-	}
+func NewURLHandler(s store.URLStore) *URLHandler {
+	return &URLHandler{store: s}
 }
 
-// for encoding json to Go Struct
+// for decoding incoming JSON into a Go struct
 type shortenRequest struct {
 	URL string `json:"url"`
 }
 
-// for decoding Go Struct to json
+// for encoding outgoing Go struct into JSON
 type shortenResponse struct {
 	Code string `json:"code"`
 }
@@ -51,13 +47,13 @@ func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Lock exclusively while mutating counter and map so two concurrent
-	// POST /shorten requests never get the same counter or corrupt the map.
-	h.mu.Lock()
-	h.counter++
-	code := strconv.FormatUint(h.counter, 10)
-	h.urls[code] = validURL
-	h.mu.Unlock()
+	code, err := h.store.Save(r.Context(), validURL)
+	if err != nil {
+		// Log the internal DB error server-side, but return a generic 500 to clients.
+		log.Printf("failed to save URL: %v", err)
+		WriteError(w, http.StatusInternalServerError, "failed to shorten URL")
+		return
+	}
 
 	WriteJSON(w, http.StatusCreated, shortenResponse{Code: code})
 }
@@ -65,14 +61,14 @@ func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
 func (h *URLHandler) Redirect(w http.ResponseWriter, r *http.Request) {
 	code := r.PathValue("code")
 
-	// RLock lets multiple concurrent GET /{code} requests read at the same time,
-	// blocking only while a POST /shorten holds the write lock.
-	h.mu.RLock()
-	originalURL, ok := h.urls[code]
-	h.mu.RUnlock()
-
-	if !ok {
+	originalURL, err := h.store.FindByCode(r.Context(), code)
+	if errors.Is(err, store.ErrNotFound) {
 		WriteError(w, http.StatusNotFound, "short URL not found")
+		return
+	}
+	if err != nil {
+		log.Printf("failed to look up code %q: %v", code, err)
+		WriteError(w, http.StatusInternalServerError, "failed to look up short URL")
 		return
 	}
 
